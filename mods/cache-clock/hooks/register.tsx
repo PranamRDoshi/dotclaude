@@ -6,11 +6,13 @@
  * turns and tool calls by category, plus subagent calls in total. It offers one Keep warm button in
  * the band above the prompt while the cache is cooling. Why: an idle session
  * that lets its cache lapse pays a full prefix write on the next message.
+ * A history button on the second row opens a pane listing the main thread's tool
+ * calls, inputs only, green or red, a red row showing its error under the pointer.
  */
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, ModelForkResult, ModelUsage, Register } from 'claude-code'
+import type { EngineInterface, ModelForkResult, ModelUsage, Register, RenderElement, RenderInput, ToolCallResult } from 'claude-code'
 
-import type { CacheClockUsageSplit } from '../types'
+import type { CacheClockCall, CacheClockUsageSplit } from '../types'
 
 const TTL_1H_MS = 60 * 60 * 1000
 const TTL_5M_MS = 5 * 60 * 1000
@@ -47,6 +49,37 @@ const isWarming = atom({ plugin: 'cache-clock', key: 'isWarming' } as const, fal
 const counts = atom({ plugin: 'cache-clock', key: 'counts' } as const, { turns: 0, tools: {}, subTools: 0 })
 
 export type Counts = { turns: number; tools: Partial<Record<string, number>>; subTools: number }
+
+// Main-thread calls for the history pane, in $.state so a reload keeps them.
+// Change the shape tag when CacheClockCall's fields change: a reload then declines the old list.
+const history = atom({ plugin: 'cache-clock', key: 'history' } as const, [], { shape: 'history-1' })
+const HISTORY_PANE = 'tool-history'
+// ponytail: the newest 200 calls only; raise it if a long session needs more of its past.
+const HISTORY_CAP = 200
+// Caps per stored call, so a huge Write input or stack trace cannot bloat $.state.
+const INPUT_CHARS = 500
+const ERROR_CHARS = 2000
+
+/** A call's input as one line: `key: value` pairs, strings bare, whitespace collapsed, capped. */
+export function inputText(args: Record<string, unknown>): string {
+  return Object.entries(args)
+    .map(([key, value]) => `${key}: ${String(typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ')}`)
+    .join('  ')
+    .slice(0, INPUT_CHARS)
+}
+
+/** Why a call failed: a hook's deny or the tool's error as the model read it; undefined when it answered. */
+export function callError(ran: ToolCallResult): string | undefined {
+  if (ran.deny !== undefined) return ran.deny.slice(0, ERROR_CHARS)
+  if (ran.isError !== true) return undefined
+  const text = ran.text ?? (typeof ran.result === 'string' ? ran.result : JSON.stringify(ran.result))
+  return (text ?? '').slice(0, ERROR_CHARS)
+}
+
+/** Opens the history pane as a dialog: it takes the keys, and Esc closes it back to the button. */
+async function openHistory($: EngineInterface): Promise<void> {
+  await $.ui.open({ id: HISTORY_PANE, title: 'Tool calls', focus: true, closeOnEscape: true })
+}
 
 // Macro categories, shown in this order; a zero category drops out.
 const TOOL_CATEGORIES = ['read', 'edit', 'bash', 'agent', 'mcp', 'web', 'other'] as const
@@ -317,7 +350,46 @@ async function keepWarm($: EngineInterface, fallbackTtl: number | null): Promise
   }
 }
 
-/** Registers the clock's hooks: stamping, clearing, ticking, the hint-row line and the band. */
+/**
+ * The hint row: the engine's line, then the coloured line beside it, then the dim counts
+ * row, which carries the history button when withHistory is set.
+ */
+function hintRow($: EngineInterface, e: RenderInput, engineLine: RenderElement, withHistory: boolean): RenderElement {
+  if (currentParts.length === 0 && currentCounts === undefined) return engineLine
+  const { Box, Button, Text } = $.ui.resolve(e)
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row" gap={2}>
+        <Box flexShrink={0}>{engineLine}</Box>
+        {/* Cut at the row's end, as the engine cut `tail`. */}
+        <Box key="cache-clock-line" flexShrink={1}>
+          <Text wrap="truncate-end">
+            {currentParts.map((runs, i) => [
+              i > 0 && '  ',
+              runs.map(run => <Text color={run.color} dimColor={run.isDim}>{run.text}</Text>),
+            ])}
+          </Text>
+        </Box>
+      </Box>
+      {/* Counts on their own row under the line, dim. */}
+      {currentCounts !== undefined && (
+        <Box flexDirection="row" gap={2}>
+          <Box key="cache-clock-counts" flexShrink={1}>
+            <Text dimColor wrap="truncate-end">{currentCounts}</Text>
+          </Box>
+          {/* The collapsed history, a button that opens its pane. */}
+          {withHistory && (
+            <Box flexShrink={0}>
+              <Button key="tool-history" label="history" onPress={() => openHistory($)} />
+            </Box>
+          )}
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+/** Registers the clock's hooks: stamping, clearing, ticking, the hint-row line, the band and the history pane. */
 export const register: Register = (on, options) => {
   const fallbackTtl = FALLBACK_TTL_MS[String(options.fallbackTtl)] ?? null
   // An unset option keeps the default; an empty string means "flag no branch".
@@ -351,7 +423,8 @@ export const register: Register = (on, options) => {
     return result
   })
 
-  // Counts only; the row redraws at turn end (or on the 30 s tick), never per call.
+  // The counts row redraws at turn end (or on the 30 s tick), never per call. The history
+  // pane redraws per call, as it reads the atom while drawing.
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     // A subagent's calls carry an agentId; they add to one total, not to the categories.
@@ -360,6 +433,14 @@ export const register: Register = (on, options) => {
     await update($, counts, c =>
       isSub ? { ...c, subTools: c.subTools + 1 } : { ...c, tools: { ...c.tools, [kind]: (c.tools[kind] ?? 0) + 1 } },
     )
+    // The history lists main-thread calls only.
+    if (!isSub) {
+      // Everything but the envelope is the tool's own input.
+      const { tool, tool_use_id: id, agentId: _agent, requestMeta: _meta, ...args } = e
+      const error = callError(ran)
+      const call: CacheClockCall = { id, tool: String(tool), input: inputText(args), ...(error === undefined ? {} : { error }) }
+      await update($, history, list => [...list, call].slice(-HISTORY_CAP))
+    }
     return ran
   }).catch(($, e, next) => next(e)) // never in the way of a tool: replay its result or run it as is
 
@@ -395,6 +476,7 @@ export const register: Register = (on, options) => {
     // /clear starts a new conversation, so its counts start over; compaction keeps them.
     if (e.reason === 'clear') {
       await update($, counts, () => ({ turns: 0, tools: {}, subTools: 0 }))
+      await update($, history, () => [])
       await clearClock($)
     }
     return next(e)
@@ -403,30 +485,38 @@ export const register: Register = (on, options) => {
   // The hint row, not $.ui.status, which the engine draws with a warning glyph and the
   // plugin's name. Our own tree, not `tail`, which the engine draws dim only and so cannot
   // carry the colour grades; the engine's line goes first, whole, so its pills stay live.
-  on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
-    const engineLine = await next(e)
-    if (currentParts.length === 0 && currentCounts === undefined) return engineLine
+  // The engine documents no Button in this row; should it refuse one, .catch draws the row
+  // without the history button rather than lose the whole status line.
+  on('ui.render', { component: 'PromptHint' }, async ($, e, next) => hintRow($, e, await next(e), true))
+    .catch(async ($, e, next) => hintRow($, e, await next(e), false))
+
+  // The history pane: newest call first, so no scroll is needed to see the latest.
+  on('ui.render', { component: 'Pane', requestId: HISTORY_PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
+    const calls = await read($, history)
+    const failed = calls.filter(call => call.error !== undefined).length
     return (
       <Box flexDirection="column">
-        <Box flexDirection="row" gap={2}>
-          <Box flexShrink={0}>{engineLine}</Box>
-          {/* Cut at the row's end, as the engine cut `tail`. */}
-          <Box key="cache-clock-line" flexShrink={1}>
-            <Text wrap="truncate-end">
-              {currentParts.map((runs, i) => [
-                i > 0 && '  ',
-                runs.map(run => <Text color={run.color} dimColor={run.isDim}>{run.text}</Text>),
-              ])}
-            </Text>
-          </Box>
+        <Text dimColor>
+          {calls.length} calls, {failed} failed, newest first. Hover a red row for its error; Esc closes.
+        </Text>
+        {/* The only part that scrolls; the summary above stays put. */}
+        <Box overflowY="scroll" flexDirection="column">
+          {calls.length === 0 && <Text dimColor>No tool calls yet.</Text>}
+          {[...calls].reverse().map(call => (
+            // Keyed, so it is the hover scope its error line reveals in.
+            <Box key={call.id} flexDirection="column">
+              <Text color={call.error === undefined ? 'success' : 'error'} wrap="truncate-end">
+                <Text bold>{call.tool}</Text>  {call.input}
+              </Text>
+              {call.error !== undefined && (
+                <Box display="none" hover={{ display: 'flex' }} paddingLeft={2}>
+                  <Text color="error" dimColor maxLines={6}>{call.error}</Text>
+                </Box>
+              )}
+            </Box>
+          ))}
         </Box>
-        {/* Counts on their own row under the line, dim. */}
-        {currentCounts !== undefined && (
-          <Box key="cache-clock-counts">
-            <Text dimColor wrap="truncate-end">{currentCounts}</Text>
-          </Box>
-        )}
       </Box>
     )
   })

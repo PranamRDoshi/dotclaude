@@ -15,6 +15,9 @@ export type CacheClockUsageSplit = {
   } | null
 }
 
+/** One main-thread tool call in the history pane: its input as one line, and the error text when it failed. */
+export type CacheClockCall = { id: string; tool: string; input: string; error?: string }
+
 declare module 'claude-code' {
   interface PluginState {
     'cache-clock': {
@@ -26,6 +29,8 @@ declare module 'claude-code' {
       isWarming: boolean
       /** Session counts for the second row: main-thread turns and tool calls by category, subagent calls in total. */
       counts: { turns: number; tools: Partial<Record<string, number>>; subTools: number }
+      /** The session's last main-thread tool calls, oldest first, capped; the history pane reads it. */
+      history: Shaped<CacheClockCall[]>
     }
   }
 }
