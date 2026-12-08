@@ -2,15 +2,15 @@
  * Tests for cache-clock: TTL detection from usage, the warm/cooling/cold
  * boundaries for both TTLs, the line's parts and colour grades (usage windows and
  * effort included), the second row's turn and tool counts, the band's visibility,
- * and the Keep warm fork.
+ * the Keep warm fork, and the history button and pane.
  * Every hook registered here stands for the engine beneath the plugin.
  */
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ModelForkResult, On } from 'claude-code'
+import type { ModelForkResult, On, ToolCallResult } from 'claude-code'
 
 import {
-  composeParts, contextBar, countsText, ctxColor, leftText, parseBranches, phaseAt, shortModel, statusText, toolCategory,
+  callError, composeParts, contextBar, countsText, ctxColor, inputText, leftText, parseBranches, phaseAt, shortModel, statusText, toolCategory,
   ttlFromUsage, usdColor,
 } from './register'
 import type { Run } from './register'
@@ -391,4 +391,83 @@ test('the second row counts main-thread turns and calls, subagent calls in one t
 
   await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
   expect(await row()).toBe(undefined)
+})
+
+const PANE = {
+  plugin: 'cache-clock',
+  component: 'Pane',
+  requestId: 'tool-history',
+  props: {
+    title: 'Tool calls',
+    isFocused: true,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 20 },
+    view: {},
+  },
+} as const
+
+test('a call input reads as one line; a deny or tool error is its error, an answer has none', () => {
+  expect(inputText({ command: 'git status\n  --short', timeout: 5 })).toBe('command: git status --short  timeout: 5')
+  expect(inputText({ todos: [{ a: 1 }] })).toBe('todos: [{"a":1}]')
+  expect(callError({ deny: 'guarded' })).toBe('guarded')
+  expect(callError({ isError: true, result: 'raw', text: 'boom' })).toBe('boom')
+  expect(callError({ isError: true, result: 'raw' })).toBe('raw')
+  expect(callError({ result: {}, text: 'fine' })).toBe(undefined)
+})
+
+test('history: the counts row button opens a dialog pane of main-thread calls, newest first, red rows hide their error, /clear empties it', async ($, on) => {
+  world(on)
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  // One answer per call, in order: Read answers, Bash fails, the subagent's Grep answers, Edit is denied.
+  const answers: ToolCallResult[] = [
+    { result: {}, text: 'ok' },
+    { isError: true, result: 'exit 1', text: 'Exit code 1\nnot a git repository' },
+    { result: {}, text: 'ok' },
+    { deny: 'guarded: no edits here' },
+  ]
+  let call = 0
+  on('tool.call', () => answers[call++] ?? { result: {} })
+  const opened: unknown[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e)
+    return { value: { isPlaced: true } }
+  })
+  await start($)
+  await $.tool.call({ tool: 'Read', file_path: '/a' })
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+  await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: 'a1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/b', old_string: 'x', new_string: 'y' })
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 5, isAborted: false, reason: 'answer' })
+
+  const hint = await $.ui.mount({ ...HINT, surface: 'terminal' })
+  expect((await hint.find({ key: 'tool-history' }))?.text).toBe('history')
+  await $.ui.press({ plugin: 'cache-clock', key: 'tool-history' })
+  await hint.unmount()
+  expect(opened).toMatchObject([{ id: 'tool-history', focus: true, closeOnEscape: true }])
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    expect((await pane.find({ type: 'Text', text: /calls,/ }))?.text).toMatch(/^3 calls, 2 failed/)
+    // Main-thread calls only, newest first, coloured by outcome.
+    const rows = await pane.findAll({ type: 'Text', text: /(file_path|command):/ })
+    expect(rows.map(row => [row.text, row.props.color])).toEqual([
+      ['Edit  file_path: /b  old_string: x  new_string: y', 'error'],
+      ['Bash  command: git status', 'error'],
+      ['Read  file_path: /a', 'success'],
+    ])
+    // Each red row holds its error in a Box the pointer reveals; a green row has none.
+    expect((await pane.find({ type: 'Text', text: 'not a git repository' }))?.props.color).toBe('error')
+    expect((await pane.find({ type: 'Text', text: 'guarded: no edits here' }))?.props.color).toBe('error')
+    // The kit's found props leave hover out, so this counts the hidden error Boxes alone.
+    const hidden = (await pane.findAll({ type: 'Box' })).filter(box => box.props.display === 'none')
+    expect(hidden).toHaveLength(2)
+    await pane.unmount()
+  }
+
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  const empty = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await empty.find({ type: 'Text', text: /No tool calls/ }))?.text).toBe('No tool calls yet.')
+  await empty.unmount()
 })

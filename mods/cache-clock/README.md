@@ -43,6 +43,19 @@ drops out. `sub` is the total of every subagent's tool calls. Calls are counted 
 the row redraws at the end of each turn and on the 30-second tick. `/clear` resets it, compaction
 does not. Calls made before the plugin loaded are not counted.
 
+## Tool call history
+
+The counts row ends in a `history` button. A click opens a pane listing the session's
+main-thread tool calls, newest first, one row each: the tool name and its input on one line, cut at
+the pane's edge. A call that answered is green. A call that failed is red, whether the tool
+reported an error or a hook denied it. Point at a red row to see the error under it. The pane takes
+the keys while it is open, and Esc closes it. It shows the summary `N calls, N failed` on top and
+scrolls the rows under it.
+
+The pane keeps the last 200 calls for the session. Each input is cut to 500 characters and each
+error to 2,000. `/clear` empties it, a plugin reload keeps it, and subagent calls are left out.
+Hover needs the fullscreen layout (`"tui": "fullscreen"`), where the terminal tracks the pointer.
+
 ## Keep warm
 
 While the cache is cooling, a Keep warm button appears in the band above the prompt. One press
@@ -68,5 +81,7 @@ have a `statusLine` in your settings, you will see both; remove the old one.
 ## Known limits
 
 - The home folder shortens to `~` on macOS and Linux layouts only.
+- A plugin listed before cache-clock in `enabledPlugins` that denies a call without passing it on
+  hides that call from the counts and the history, since cache-clock never sees it.
 - The branch comes from `git` through the engine's process API, which the engine marks as CLI
   only. In the desktop app the branch may be missing.
