@@ -46,15 +46,21 @@ does not. Calls made before the plugin loaded are not counted.
 ## Tool call history
 
 The counts row ends in a `history` button. A click opens a pane listing the session's
-main-thread tool calls, newest first, one row each: the tool name and its input on one line, cut at
-the pane's edge. A call that answered is green. A call that failed is red, whether the tool
-reported an error or a hook denied it. Point at a red row to see the error under it. The pane takes
-the keys while it is open, and Esc closes it. It shows the summary `N calls, N failed` on top and
-scrolls the rows under it.
+main-thread tool calls, newest first, one row each: the local time the call started, the tool
+name, and its input squeezed onto the rest of the row. A call that answered is green. A call that
+failed is red, whether the tool reported an error or a hook denied it. Point at a red row to see
+the first lines of its error under it.
 
-The pane keeps the last 200 calls for the session. Each input is cut to 500 characters and each
-error to 2,000. `/clear` empties it, a plugin reload keeps it, and subagent calls are left out.
-Hover needs the fullscreen layout (`"tui": "fullscreen"`), where the terminal tracks the pointer.
+Click a row, or move to it with Tab and press Enter, to expand it: every input argument on its
+own line, then the full error for a failed call. One row is open at a time. Opening another
+closes the first, and clicking the open row closes it. The pane takes the keys while it is open,
+and Esc closes it.
+
+The pane keeps the last 200 calls for the session. Each input is cut to 500 characters, with a
+note of how much was left out, and each error to 2,000. Edit, Write and NotebookEdit calls keep
+their name and time only, because their inputs are whole file bodies. `/clear` empties the list,
+a plugin reload keeps it, and subagent calls are left out. Hover needs the fullscreen layout
+(`"tui": "fullscreen"`), where the terminal tracks the pointer.
 
 ## Keep warm
 
