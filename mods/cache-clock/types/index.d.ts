@@ -15,8 +15,11 @@ export type CacheClockUsageSplit = {
   } | null
 }
 
-/** One main-thread tool call in the history pane: its input as one line, and the error text when it failed. */
-export type CacheClockCall = { id: string; tool: string; input: string; error?: string }
+/**
+ * One main-thread tool call in the history pane: its start (epoch ms), its input as stored
+ * (absent for file edits and writes, which keep their name alone) and the error when it failed.
+ */
+export type CacheClockCall = { id: string; tool: string; at: number; input?: string; error?: string }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -31,6 +34,8 @@ declare module 'claude-code' {
       counts: { turns: number; tools: Partial<Record<string, number>>; subTools: number }
       /** The session's last main-thread tool calls, oldest first, capped; the history pane reads it. */
       history: Shaped<CacheClockCall[]>
+      /** The id of the one expanded history row; null while none is. */
+      expanded: string | null
     }
   }
 }

@@ -10,7 +10,7 @@ import type { Engine } from 'claude-code/testing'
 import type { ModelForkResult, On, ToolCallResult } from 'claude-code'
 
 import {
-  callError, composeParts, contextBar, countsText, ctxColor, inputText, leftText, parseBranches, phaseAt, shortModel, statusText, toolCategory,
+  callError, clockText, composeParts, contextBar, countsText, ctxColor, inputText, leftText, oneLine, parseBranches, phaseAt, shortModel, statusText, toolCategory,
   ttlFromUsage, usdColor,
 } from './register'
 import type { Run } from './register'
@@ -407,25 +407,32 @@ const PANE = {
   },
 } as const
 
-test('a call input reads as one line; a deny or tool error is its error, an answer has none', () => {
-  expect(inputText({ command: 'git status\n  --short', timeout: 5 })).toBe('command: git status --short  timeout: 5')
-  expect(inputText({ todos: [{ a: 1 }] })).toBe('todos: [{"a":1}]')
+test('a stored input keeps one line per argument, cut at 500 with a note; a deny or tool error is its error', () => {
+  expect(inputText({ command: 'git status\n  --short', timeout: 5 })).toBe('command: git status\n  --short\ntimeout: 5')
+  expect(inputText({ todos: [{ a: 1 }] })).toBe('todos: [\n  {\n    "a": 1\n  }\n]')
+  expect(inputText({ pattern: 'x'.repeat(600) })).toBe(`pattern: ${'x'.repeat(491)}… 109 more characters`)
+  expect(oneLine('command: git status\n  --short', 40)).toBe('command: git status --short')
+  expect(oneLine('abcdefghij', 5)).toBe('abcd…')
+  // Built in local time, so the check holds in any timezone.
+  expect(clockText(new Date(2026, 11, 8, 9, 5, 7).getTime())).toBe('09:05:07')
   expect(callError({ deny: 'guarded' })).toBe('guarded')
   expect(callError({ isError: true, result: 'raw', text: 'boom' })).toBe('boom')
   expect(callError({ isError: true, result: 'raw' })).toBe('raw')
   expect(callError({ result: {}, text: 'fine' })).toBe(undefined)
 })
 
-test('history: the counts row button opens a dialog pane of main-thread calls, newest first, red rows hide their error, /clear empties it', async ($, on) => {
+test('history: the counts row button opens a dialog pane of main-thread calls, newest first, timed and coloured', async ($, on) => {
   world(on)
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  // One answer per call, in order: Read answers, Bash fails, the subagent's Grep answers, Edit is denied.
+  // One answer per call, in order: Read answers, Bash fails, the subagent's Grep answers, Edit is
+  // denied, Write answers.
   const answers: ToolCallResult[] = [
     { result: {}, text: 'ok' },
     { isError: true, result: 'exit 1', text: 'Exit code 1\nnot a git repository' },
     { result: {}, text: 'ok' },
     { deny: 'guarded: no edits here' },
+    { result: {}, text: 'ok' },
   ]
   let call = 0
   on('tool.call', () => answers[call++] ?? { result: {} })
@@ -439,6 +446,7 @@ test('history: the counts row button opens a dialog pane of main-thread calls, n
   await $.tool.call({ tool: 'Bash', command: 'git status' })
   await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: 'a1' })
   await $.tool.call({ tool: 'Edit', file_path: '/b', old_string: 'x', new_string: 'y' })
+  await $.tool.call({ tool: 'Write', file_path: '/c', content: 'a big file' })
   await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 5, isAborted: false, reason: 'answer' })
 
   const hint = await $.ui.mount({ ...HINT, surface: 'terminal' })
@@ -449,22 +457,60 @@ test('history: the counts row button opens a dialog pane of main-thread calls, n
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const pane = await $.ui.mount({ ...PANE, surface })
-    expect((await pane.find({ type: 'Text', text: /calls,/ }))?.text).toMatch(/^3 calls, 2 failed/)
-    // Main-thread calls only, newest first, coloured by outcome.
-    const rows = await pane.findAll({ type: 'Text', text: /(file_path|command):/ })
-    expect(rows.map(row => [row.text, row.props.color])).toEqual([
-      ['Edit  file_path: /b  old_string: x  new_string: y', 'error'],
-      ['Bash  command: git status', 'error'],
-      ['Read  file_path: /a', 'success'],
-    ])
-    // Each red row holds its error in a Box the pointer reveals; a green row has none.
-    expect((await pane.find({ type: 'Text', text: 'not a git repository' }))?.props.color).toBe('error')
-    expect((await pane.find({ type: 'Text', text: 'guarded: no edits here' }))?.props.color).toBe('error')
-    // The kit's found props leave hover out, so this counts the hidden error Boxes alone.
+    expect((await pane.find({ type: 'Text', text: /calls,/ }))?.text).toMatch(/^4 calls, 2 failed/)
+    // Rows with more to show are Buttons; the answered Write has neither input nor error, so it is text.
+    const rows = (await pane.findAll({ type: 'Button' })).map(row => row.text.replace(/\d\d:\d\d:\d\d/, 'T'))
+    expect(rows).toEqual(['▸ T  Edit  (input not kept)', '▸ T  Bash  command: git status', '▸ T  Read  file_path: /a'])
+    expect((await pane.find({ type: 'Text', text: /Write/ }))?.text).toMatch(/^ {2}\d\d:\d\d:\d\d {2}Write {2}\(input not kept\)$/)
+    // Each red row holds its error in a Box the pointer reveals; the kit's found props leave hover
+    // out, so this counts the hidden Boxes alone.
     const hidden = (await pane.findAll({ type: 'Box' })).filter(box => box.props.display === 'none')
     expect(hidden).toHaveLength(2)
     await pane.unmount()
   }
+})
+
+test('history: a click expands one row to its full input and error, and another click moves or closes it', async ($, on) => {
+  world(on)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  const answers: ToolCallResult[] = [
+    { result: {}, text: 'ok' },
+    { isError: true, result: 'exit 1', text: 'Exit code 1\nnot a git repository' },
+  ]
+  let call = 0
+  on('tool.call', () => answers[call++] ?? { result: {} })
+  await start($)
+  await $.tool.call({ tool: 'Read', file_path: '/a', limit: 20 })
+  await $.tool.call({ tool: 'Bash', command: 'git status\n  --short' })
+  // Stays mounted: a press needs its Button on screen, and each press redraws this drawing.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  /** The rows' markers, the drawn texts and the count of hidden error Boxes, newest row first. */
+  const view = async () => ({
+    markers: (await pane.findAll({ type: 'Button' })).map(row => row.text.slice(0, 1)),
+    shown: (await pane.findAll({ type: 'Text' })).map(t => t.text),
+    hidden: (await pane.findAll({ type: 'Box' })).filter(box => box.props.display === 'none').length,
+  })
+  const [bash, read] = (await pane.findAll({ type: 'Button' })).map(row => row.key ?? '')
+  expect((await view()).markers).toEqual(['▸', '▸'])
+
+  await $.ui.press({ plugin: 'cache-clock', key: bash! })
+  let v = await view()
+  expect(v.markers).toEqual(['▾', '▸'])
+  // The full input keeps its lines, and the full error follows it; the hover copy goes while open.
+  expect(v.shown).toContain('command: git status\n  --short')
+  expect(v.shown).toContain('Exit code 1\nnot a git repository')
+  expect(v.hidden).toBe(0)
+
+  await $.ui.press({ plugin: 'cache-clock', key: read! })
+  v = await view()
+  expect(v.markers).toEqual(['▸', '▾'])
+  expect(v.shown).toContain('file_path: /a\nlimit: 20')
+  expect(v.shown).not.toContain('command: git status\n  --short')
+  expect(v.hidden).toBe(1)
+
+  await $.ui.press({ plugin: 'cache-clock', key: read! })
+  expect((await view()).markers).toEqual(['▸', '▸'])
+  await pane.unmount()
 
   await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
   const empty = await $.ui.mount({ ...PANE, surface: 'terminal' })

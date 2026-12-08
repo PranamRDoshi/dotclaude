@@ -7,7 +7,8 @@
  * the band above the prompt while the cache is cooling. Why: an idle session
  * that lets its cache lapse pays a full prefix write on the next message.
  * A history button on the second row opens a pane listing the main thread's tool
- * calls, inputs only, green or red, a red row showing its error under the pointer.
+ * calls with their start time, green or red, a red row showing its error under the
+ * pointer; a click expands one row to its full input and error.
  */
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ModelForkResult, ModelUsage, Register, RenderElement, RenderInput, ToolCallResult } from 'claude-code'
@@ -52,20 +53,37 @@ export type Counts = { turns: number; tools: Partial<Record<string, number>>; su
 
 // Main-thread calls for the history pane, in $.state so a reload keeps them.
 // Change the shape tag when CacheClockCall's fields change: a reload then declines the old list.
-const history = atom({ plugin: 'cache-clock', key: 'history' } as const, [], { shape: 'history-1' })
+const history = atom({ plugin: 'cache-clock', key: 'history' } as const, [], { shape: 'history-2' })
+// One id, not a set, so expanding a row collapses whichever was open.
+const expanded = atom({ plugin: 'cache-clock', key: 'expanded' } as const, null)
 const HISTORY_PANE = 'tool-history'
 // ponytail: the newest 200 calls only; raise it if a long session needs more of its past.
 const HISTORY_CAP = 200
-// Caps per stored call, so a huge Write input or stack trace cannot bloat $.state.
+// Caps per stored call, so a stack trace cannot bloat $.state.
 const INPUT_CHARS = 500
 const ERROR_CHARS = 2000
 
-/** A call's input as one line: `key: value` pairs, strings bare, whitespace collapsed, capped. */
+/**
+ * A call's input as stored: one `key: value` line per argument, strings as written, other
+ * values as indented JSON, cut at INPUT_CHARS with a note of how much was left out.
+ */
 export function inputText(args: Record<string, unknown>): string {
-  return Object.entries(args)
-    .map(([key, value]) => `${key}: ${String(typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ')}`)
-    .join('  ')
-    .slice(0, INPUT_CHARS)
+  const text = Object.entries(args)
+    .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value, null, 2)}`)
+    .join('\n')
+  return text.length > INPUT_CHARS ? `${text.slice(0, INPUT_CHARS)}… ${text.length - INPUT_CHARS} more characters` : text
+}
+
+/** Squeezes stored text onto one row of `width` columns; an ellipsis marks a cut. */
+export function oneLine(text: string, width: number): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length > width ? `${line.slice(0, Math.max(0, width - 1))}…` : line
+}
+
+/** A call's start as local HH:MM:SS; the mod's runtime keeps the machine's timezone. */
+export function clockText(ms: number): string {
+  const d = new Date(ms)
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
 
 /** Why a call failed: a hook's deny or the tool's error as the model read it; undefined when it answered. */
@@ -389,6 +407,56 @@ function hintRow($: EngineInterface, e: RenderInput, engineLine: RenderElement, 
   )
 }
 
+/**
+ * One history row: time, tool and input squeezed to the pane's width, green or red. A row
+ * with more to show is a Button that expands it in place (full input, then full error) and
+ * collapses any other; a red row that is not expanded reveals its error under the pointer.
+ */
+function historyRow($: EngineInterface, e: RenderInput, call: CacheClockCall, isOpen: boolean, columns: number): RenderElement {
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const color = call.error === undefined ? 'success' : 'error'
+  const time = clockText(call.at)
+  // What the marker, time, tool and gaps leave of the row; ponytail: assumes one column a character.
+  const room = Math.max(10, columns - time.length - call.tool.length - 8)
+  const runs = [
+    <Text dimColor>{time}  </Text>,
+    <Text color={color} bold>{call.tool}</Text>,
+    call.input === undefined
+      ? <Text dimColor>  (input not kept)</Text>
+      : <Text color={color}>  {oneLine(call.input, room)}</Text>,
+  ]
+  const hasMore = call.input !== undefined || call.error !== undefined
+  // Pressing the open row closes it; pressing another replaces it, so one row is open at most.
+  const toggle = () => update($, expanded, id => (id === call.id ? null : call.id))
+  return (
+    // Keyed, so it is the hover scope its error line reveals in.
+    <Box key={`row-${call.id}`} flexDirection="column">
+      {hasMore ? (
+        <Button key={call.id} plain onPress={toggle}>
+          {isOpen ? '▾ ' : '▸ '}
+          {runs}
+        </Button>
+      ) : (
+        <Text>
+          {'  '}
+          {runs}
+        </Text>
+      )}
+      {isOpen && (
+        <Box flexDirection="column" paddingLeft={4}>
+          {call.input !== undefined && <Text>{call.input}</Text>}
+          {call.error !== undefined && <Text color="error">{call.error}</Text>}
+        </Box>
+      )}
+      {!isOpen && call.error !== undefined && (
+        <Box display="none" hover={{ display: 'flex' }} paddingLeft={4}>
+          <Text color="error" dimColor maxLines={6}>{call.error}</Text>
+        </Box>
+      )}
+    </Box>
+  )
+}
+
 /** Registers the clock's hooks: stamping, clearing, ticking, the hint-row line, the band and the history pane. */
 export const register: Register = (on, options) => {
   const fallbackTtl = FALLBACK_TTL_MS[String(options.fallbackTtl)] ?? null
@@ -426,6 +494,8 @@ export const register: Register = (on, options) => {
   // The counts row redraws at turn end (or on the 30 s tick), never per call. The history
   // pane redraws per call, as it reads the atom while drawing.
   on('tool.call', async ($, e, next) => {
+    // The call's start time, for its history row.
+    const at = await $.clock.now()
     const ran = await next(e)
     // A subagent's calls carry an agentId; they add to one total, not to the categories.
     const isSub = e.agentId !== undefined
@@ -438,7 +508,15 @@ export const register: Register = (on, options) => {
       // Everything but the envelope is the tool's own input.
       const { tool, tool_use_id: id, agentId: _agent, requestMeta: _meta, ...args } = e
       const error = callError(ran)
-      const call: CacheClockCall = { id, tool: String(tool), input: inputText(args), ...(error === undefined ? {} : { error }) }
+      // File edits and writes carry large inputs, so they keep their name alone.
+      const isEdit = toolCategory(String(tool)) === 'edit'
+      const call: CacheClockCall = {
+        id,
+        tool: String(tool),
+        at,
+        ...(isEdit ? {} : { input: inputText(args) }),
+        ...(error === undefined ? {} : { error }),
+      }
       await update($, history, list => [...list, call].slice(-HISTORY_CAP))
     }
     return ran
@@ -477,6 +555,7 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear') {
       await update($, counts, () => ({ turns: 0, tools: {}, subTools: 0 }))
       await update($, history, () => [])
+      await update($, expanded, () => null)
       await clearClock($)
     }
     return next(e)
@@ -493,29 +572,18 @@ export const register: Register = (on, options) => {
   // The history pane: newest call first, so no scroll is needed to see the latest.
   on('ui.render', { component: 'Pane', requestId: HISTORY_PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const calls = await read($, history)
+    const [calls, open] = await Promise.all([read($, history), read($, expanded)])
     const failed = calls.filter(call => call.error !== undefined).length
     return (
       <Box flexDirection="column">
         <Text dimColor>
-          {calls.length} calls, {failed} failed, newest first. Hover a red row for its error; Esc closes.
+          {calls.length} calls, {failed} failed, newest first. Click a row for all of it; hover a red row for its
+          error; Esc closes.
         </Text>
         {/* The only part that scrolls; the summary above stays put. */}
         <Box overflowY="scroll" flexDirection="column">
           {calls.length === 0 && <Text dimColor>No tool calls yet.</Text>}
-          {[...calls].reverse().map(call => (
-            // Keyed, so it is the hover scope its error line reveals in.
-            <Box key={call.id} flexDirection="column">
-              <Text color={call.error === undefined ? 'success' : 'error'} wrap="truncate-end">
-                <Text bold>{call.tool}</Text>  {call.input}
-              </Text>
-              {call.error !== undefined && (
-                <Box display="none" hover={{ display: 'flex' }} paddingLeft={2}>
-                  <Text color="error" dimColor maxLines={6}>{call.error}</Text>
-                </Box>
-              )}
-            </Box>
-          ))}
+          {[...calls].reverse().map(call => historyRow($, e, call, call.id === open, e.props.bodyColumns))}
         </Box>
       </Box>
     )
